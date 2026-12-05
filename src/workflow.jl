@@ -5,6 +5,7 @@ function solve!(canvas::Canvas, profile::AbstractCurrentProfile, Nout::Int, Nin:
                 debug=0,
                 relax::Real=0.5,
                 tolerance::Real=0.0,
+                tolerance_derivatives::Real=max(tolerance, DERIVATIVE_TOLERANCE_FLOOR),
                 control::Union{Nothing, Symbol}=:shape,
                 fixed_coils::AbstractVector{Int}=canvas.fixed_coils,
                 initialize_current::Bool=(all(iszero, canvas.Ψ) && control !== :eddy),
@@ -37,19 +38,44 @@ function solve!(canvas::Canvas, profile::AbstractCurrentProfile, Nout::Int, Nin:
         b_offset = zeros(eltype(Acps), size(Acps, 1))
         fcs = @views coils[fixed_coils]
         VacuumFields.offset_b!(b_offset; fixed_coils=fcs, canvas.flux_cps, canvas.iso_cps, canvas.saddle_cps, canvas.field_cps)
-        return _solve!(canvas, profile, Nout, Nin; debug, relax, tolerance, control, compute_Ip_from, initialize_current, fixed_coils, Acps, b_offset)
+        return _solve!(canvas, profile, Nout, Nin; debug, relax, tolerance, tolerance_derivatives, control, compute_Ip_from, initialize_current, fixed_coils, Acps, b_offset)
 
     elseif control in (:vertical, :radial, :position)
-        return _solve!(canvas, profile, Nout, Nin; debug, relax, tolerance, control, compute_Ip_from, initialize_current, Rtarget, Ztarget)
+        return _solve!(canvas, profile, Nout, Nin; debug, relax, tolerance, tolerance_derivatives, control, compute_Ip_from, initialize_current, Rtarget, Ztarget)
 
     else
-        return _solve!(canvas, profile, Nout, Nin; debug, relax, tolerance, control, compute_Ip_from, initialize_current)
+        return _solve!(canvas, profile, Nout, Nin; debug, relax, tolerance, tolerance_derivatives, control, compute_Ip_from, initialize_current)
     end
+end
+
+# The change of the derivatives between iterations stops decreasing near 1e-6, so a tighter tolerance is never met
+const DERIVATIVE_TOLERANCE_FLOOR = 1e-5
+
+"""
+    derivative_error(Ψ, Ψ0, relax)
+
+Change of the derivatives carried by a dual number between two iterations, relative to their largest magnitude and to
+the relaxation (the same measure as for the value). Zero for numbers that carry no derivatives.
+
+A fixed-point iteration on dual numbers propagates the derivatives along with the value, and they settle later than
+the value does: stopping on the value alone can return a solution whose derivatives are still far from converged.
+`solve!` therefore also requires this error to be at most `tolerance_derivatives`, by default the `tolerance` of the
+value but not below `DERIVATIVE_TOLERANCE_FLOOR`.
+"""
+derivative_error(Ψ::Real, Ψ0::Real, relax::Real) = 0.0
+
+function derivative_error(Ψ::D, Ψ0::D, relax::Real) where {D<:ForwardDiff.Dual}
+    p = ForwardDiff.partials(Ψ)
+    p0 = ForwardDiff.partials(Ψ0)
+    change = maximum(k -> abs(ForwardDiff.value(p[k] - p0[k])), eachindex(p); init=0.0)
+    scale = maximum(k -> abs(ForwardDiff.value(p0[k])), eachindex(p0); init=0.0)
+    change == 0.0 && return 0.0
+    return change / (relax * scale)
 end
 
 # common solve
 function _solve!(canvas::Canvas, profile::AbstractCurrentProfile, Nout::Int, Nin::Int;
-                 debug, relax::Real, tolerance::Real, control::Union{Nothing, Symbol}, compute_Ip_from::Symbol,
+                 debug, relax::Real, tolerance::Real, tolerance_derivatives::Real=max(tolerance, DERIVATIVE_TOLERANCE_FLOOR), control::Union{Nothing, Symbol}, compute_Ip_from::Symbol,
                  initialize_current::Bool=false, Rtarget=nothing, Ztarget=nothing, fixed_coils=nothing, Acps=nothing, b_offset=nothing)
 
     Ψ, Ψpl = canvas.Ψ, canvas._Ψpl
@@ -59,6 +85,7 @@ function _solve!(canvas::Canvas, profile::AbstractCurrentProfile, Nout::Int, Nin
     sum(debug) > 0 && println("\t\tΨaxis\t\tΔΨ\t\tError")
     converged = false
     error_outer = 0.0
+    error_derivatives = 0.0
     update_surfaces = (compute_Ip_from === :fsa) || (profile isa Union{PressureJtoR, PressureJt})
     for j in 1:Nout
         Ψa0 = canvas.Ψaxis
@@ -104,7 +131,9 @@ function _solve!(canvas::Canvas, profile::AbstractCurrentProfile, Nout::Int, Nin
             flush(stdout)
         end
         sum(debug) == 2 && display(plot(canvas))
-        if error_outer < tolerance
+        # on dual numbers the comparison above sees the value only: the derivatives must have settled too
+        error_derivatives = derivative_error(canvas.Ψaxis, Ψa0, relax)
+        if error_outer < tolerance && error_derivatives <= tolerance_derivatives
             converged = true
             break
         end
@@ -114,7 +143,7 @@ function _solve!(canvas::Canvas, profile::AbstractCurrentProfile, Nout::Int, Nin
         # Always surface non-convergence: callers that ignore the return code
         # (e.g. actor loops) otherwise finalize a half-converged canvas with no
         # trace in the logs. maxlog keeps a diverging time loop from flooding.
-        @warn "FRESCO did not converge to $(error_outer) > $(tolerance) in $(Nout) iterations" maxlog = 20
+        @warn "FRESCO did not converge in $(Nout) iterations: error $(ForwardDiff.value(error_outer)), tolerance $(tolerance); of the derivatives $(error_derivatives), tolerance $(tolerance_derivatives)" maxlog = 20
         return 1
     end
 

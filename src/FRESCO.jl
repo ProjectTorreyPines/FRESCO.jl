@@ -3,6 +3,7 @@ module FRESCO
 
 using LinearAlgebra
 import IMAS
+import IMAS: ForwardDiff
 import VacuumFields
 import IMASutils
 using IMASutils: trapz
